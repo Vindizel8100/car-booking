@@ -247,7 +247,8 @@ function cancelRequest(me, id) {
   hist(r.data.status === 'approved' ? 'ביטול נסיעה מאושרת' : 'ביטול בקשה', r.data.userName, tripTxt(r.data) + (r.data.carId ? ' – ' + carNameOf(r.data.carId) : ''), r.data.id);
   notifyQ(r.data, 'עדכון בנסיעה שלך', 'הנסיעה בוטלה' + (me.role !== 'admin' && me.name !== r.data.userName ? ' ע״י ' + me.name : '') + ': ' + tripTxt(r.data));
   if (me.role !== 'admin' && r.data.status === 'approved') notifyAdmins(me.name + ' ביטל נסיעה מאושרת: ' + tripTxt(r.data) + ' – ' + carNameOf(r.data.carId) + ' התפנה', me.name);
-  return { ok: true };
+  var auto = r.data.status === 'approved' && r.data.carId ? autoFillFreed(r.data.carId, dateList(r.data.fromDate, r.data.toDate), r.data.id) : [];
+  return { ok: true, autoAssigned: auto };
 }
 
 /* ביטול ימים מסוימים מתוך בקשה של כמה ימים. הימים שנשארו ממשיכים עם אותו סטטוס ואותו רכב */
@@ -285,7 +286,46 @@ function cancelDays(me, id, days) {
   hist('ביטול ימים', q.userName, 'נסיעה ל' + q.destination + ': בוטלו ' + daysTxt, q.id);
   notifyQ(q, 'עדכון בנסיעה שלך', 'בוטלו ימים בנסיעה ל' + q.destination + ': ' + daysTxt);
   if (me.role !== 'admin' && q.status === 'approved') notifyAdmins(me.name + ' ביטל ימים בנסיעה ל' + q.destination + ': ' + daysTxt + ' – ' + carNameOf(q.carId) + ' התפנה בימים האלה', me.name);
-  return { ok: true };
+  var auto = q.status === 'approved' && q.carId ? autoFillFreed(q.carId, dropped, q.id) : [];
+  return { ok: true, autoAssigned: auto };
+}
+
+/* שיבוץ אוטומטי: כשנסיעה מאושרת מתבטלת והרכב מתפנה, עוברים על הבקשות הממתינות לפי סדר ההגשה
+   (מי שביקש ראשון מקבל ראשון). בקשה ממתינה שהרכב שהתפנה פנוי בכל הימים שלה – מאושרת מיד ברכב הזה,
+   כדי שהעובד לא יצטרך לבטל את הבקשה ולשריין מחדש. בקשה שהרכב מתאים לה רק בחלק מהימים נשארת למזכירה. */
+function autoFillFreed(carId, freedDays, skipId) {
+  var out = [];
+  if (!carId || !freedDays || !freedDays.length) return out;
+  var car = findRow('Cars', 'id', carId);
+  if (!car || car.data.active !== 'yes') return out;
+  var today = todayStr();
+  var days = freedDays.filter(function (d) { return d >= today; }).sort();
+  if (!days.length) return out;
+  var lo = days[0], hi = days[days.length - 1], free = {};
+  days.forEach(function (d) { free[d] = 1; });
+  dirty('Requests');
+  var all = readRows('Requests');
+  var cands = all.filter(function (x) {
+    return x.status === 'pending' && x.id !== skipId && x.fromDate >= today && x.fromDate <= hi && x.toDate >= lo &&
+      dateList(x.fromDate, x.toDate).some(function (d) { return free[d]; });
+  }).sort(function (a, b) { return a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0; });
+  var stamp = nowStr();
+  cands.forEach(function (x) {
+    var clash = all.some(function (y) { return y.id !== x.id && y.status === 'approved' && y.carId === carId && y.fromDate <= x.toDate && y.toDate >= x.fromDate; });
+    if (clash || maintClash(carId, x.fromDate, x.toDate)) return;
+    var hasCar = all.some(function (y) { return y.id !== x.id && y.status === 'approved' && y.userName === x.userName && y.fromDate <= x.toDate && y.toDate >= x.fromDate; });
+    if (hasCar) return;
+    var r = findRow('Requests', 'id', x.id);
+    if (!r || r.data.status !== 'pending') return;
+    updateRow('Requests', r.row, { status: 'approved', carId: carId, decidedAt: stamp, decidedBy: 'שיבוץ אוטומטי' });
+    x.status = 'approved'; x.carId = carId; // כדי שהבקשה הבאה בתור תראה שהרכב כבר תפוס
+    var t = tripTxt(x) + ' – ' + car.data.name;
+    notifyQ(x, 'שוריין לך רכב ✓', car.data.name + ' התפנה ושובץ לך אוטומטית: ' + tripTxt(x) + '. אין צורך לעשות כלום');
+    notifyAdmins('שיבוץ אוטומטי: ' + car.data.name + ' התפנה ושובץ ל' + x.userName + ' (' + tripTxt(x) + ')', ME && ME.name);
+    hist('שיבוץ אוטומטי', x.userName, t + ' · הרכב התפנה מביטול', x.id);
+    out.push({ userName: x.userName, carName: car.data.name, fromDate: x.fromDate, toDate: x.toDate });
+  });
+  return out;
 }
 
 function newId() { return 'r' + Date.now().toString(36) + Math.floor(Math.random() * 100000).toString(36); }

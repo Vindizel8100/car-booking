@@ -1763,7 +1763,7 @@ $('tripPanel').addEventListener('click', function (e) {
   var b = e.target.closest('[data-tp]'); if (!b) return;
   var a = b.getAttribute('data-tp'), q = reqById(S.tripId); if (!q) return;
   if (a === 'x') return closeTrip();
-  var done = function (r, okText) { if (!r.ok) { boardMsg(r.message); } else { boardMsg(okText, true); closeTrip(); } if (r.data) applyAdmin(r); else loadAdmin(); };
+  var done = function (r, okText) { if (!r.ok) { boardMsg(r.message); } else { (r.autoAssigned || []).forEach(function (x) { okText += '. ' + x.carName + ' שובץ אוטומטית ל' + x.userName + ' (ממתין)'; }); boardMsg(okText, true); closeTrip(); } if (r.data) applyAdmin(r); else loadAdmin(); };
   if (a === 'save') {
     var body = { id: q.id };
     this.querySelectorAll('[data-k]').forEach(function (el) { body[el.getAttribute('data-k')] = el.value; });
