@@ -744,6 +744,8 @@ function adminData() {
 function decide(me, q) {
   var r = findRow('Requests', 'id', q.id);
   if (!r) return { ok: false, message: 'הבקשה לא נמצאה' };
+  // נסיעה שבוטלה לא חוזרת לחיים ממסך ישן של מנהל
+  if (r.data.status === 'cancelled') return { ok: false, message: 'העובד ביטל את הנסיעה הזאת. רענן את הדף' };
   if (q.decision === 'reject') {
     if (!clip(q.note, 200)) return { ok: false, message: 'יש לכתוב סיבה לדחייה' };
     updateRow('Requests', r.row, { status: 'rejected', carId: '', adminNote: clip(q.note, 200), decidedAt: nowStr(), decidedBy: me.name });
