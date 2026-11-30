@@ -371,8 +371,8 @@ table.t th{color:var(--muted);font-weight:500;border-top:none}
     </div>
     <div class="card stack" style="gap:10px">
       <h2 style="margin:0">קילומטראז' וטיפולים</h2>
-      <p class="muted" style="margin:0">טיפול כל 15,000 ק״מ. תקבל התראה כשרכב מגיע ל-500 ק״מ לפני טיפול.</p>
-      <div style="overflow-x:auto"><table class="t" style="min-width:560px"><thead><tr><th>רכב</th><th>קילומטראז' אחרון</th><th>דווח ע״י</th><th>הטיפול הבא</th><th>נשאר</th></tr></thead><tbody id="kmTable"></tbody></table></div>
+      <p class="muted" style="margin:0">טיפול כל 15,000 ק״מ. תקבל התראה כשרכב מגיע ל-500 ק״מ לפני טיפול. אחרי טיפול לחץ "בוצע טיפול", והספירה תתחיל מחדש עד הטיפול הבא.</p>
+      <div style="overflow-x:auto"><table class="t" style="min-width:660px"><thead><tr><th>רכב</th><th>קילומטראז' אחרון</th><th>דווח ע״י</th><th>הטיפול הבא</th><th>נשאר</th><th></th></tr></thead><tbody id="kmTable"></tbody></table></div>
       <form id="akForm" style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end">
         <label class="f" style="flex:1 1 150px">רכב<select class="i" id="akCar"></select></label>
         <label class="f" style="flex:1 1 150px">קילומטראז'<input class="i" id="akKm" inputmode="numeric" autocomplete="off"></label>
@@ -390,6 +390,7 @@ table.t th{color:var(--muted);font-weight:500;border-top:none}
         <label class="f">מתאריך<input class="i" type="date" id="tFrom" required></label>
         <label class="f">עד תאריך<input class="i" type="date" id="tTo" required></label>
       </div>
+      <label class="check"><input type="checkbox" id="tSvc"> זה טיפול תקופתי (15,000) – לאפס את הספירה לטיפול הבא</label>
       <button class="btn" type="submit" id="tBtn">סמן כבטיפול</button>
       <div id="tList" class="stack" style="gap:8px"></div>
     </form>
@@ -400,7 +401,7 @@ table.t th{color:var(--muted);font-weight:500;border-top:none}
 <div id="loading" class="center"><span class="spin"></span></div>
 
 <script>
-var APP_VERSION = '2026-11-26-6';
+var APP_VERSION = '2026-11-30-1';
 var API = 'https://script.google.com/macros/s/AKfycbxx1JL_72prP_jSFRQzfS3mdFycX1QDMK7Udg58ApQ7if3GptH0eQyUbRFwSElW9VU/exec';
 var S = { editUser: null, token: null, name: '', role: '', view: '', data: null, week: 0, mine: null };
 var $ = function (id) { return document.getElementById(id); };
@@ -1119,7 +1120,15 @@ $('rejList').addEventListener('change', function (e) {
    לכל רכב פנוי מחושב ניקוד (נמוך = עדיף):
    ממשיך נסיעה של אותו עובד ביום הסמוך (‎-50), נסע בו לאחרונה (‎-10), קרוב לטיפול – פחות מ-500 ק״מ (‎+100),
    ימי שימוש ב-30 הימים האחרונים (‎+1 ליום, לאיזון השחיקה), ובשוויון – פחות קילומטראז'. */
-function nextServiceKm(km) { return Math.max(15000, Math.ceil(km / 15000) * 15000); }
+function svcDoneOf(carId) { return (S.data && S.data.svcDone && S.data.svcDone[carId]) || 0; }
+/* הטיפול הבא: 15,000 אחרי הטיפול האחרון שבוצע (טיפול מוקדם לא "מקצר" את הבא) */
+function nextServiceKm(km, carId) { var done = carId ? svcDoneOf(carId) : 0; return Math.max(15000, Math.ceil(km / 15000) * 15000, done ? done + 15000 : 0); }
+/* איזה טיפול מבצעים עכשיו (זהה לשרת) */
+function dueServiceKm(km, carId) {
+  var done = svcDoneOf(carId), passed = Math.floor(km / 15000) * 15000;
+  if (passed > done && passed > 0 && km - passed < 7500) return passed;
+  return nextServiceKm(km, carId);
+}
 function suggestCar(q, free) {
   if (!free || !free.length || !S.data) return null;
   var reqs = S.data.requests.filter(function (r) { return r.status === 'approved' && r.id !== q.id; });
@@ -1128,7 +1137,7 @@ function suggestCar(q, free) {
   free.forEach(function (c) {
     var score = 0, why = '';
     var km = S.data.carKm && S.data.carKm[c.id];
-    if (km && nextServiceKm(km.km) - km.km <= 500) { score += 100; }
+    if (km && nextServiceKm(km.km, c.id) - km.km <= 500) { score += 100; }
     var adj = reqs.some(function (r) { return r.carId === c.id && r.userName === q.userName && (r.toDate === dayBefore || r.fromDate === dayAfter); });
     if (adj) { score -= 50; why = 'ממשיך את הנסיעה של ' + q.userName + ' ביום הסמוך'; }
     else if (reqs.some(function (r) { return r.carId === c.id && r.userName === q.userName && r.toDate >= since; })) { score -= 10; why = q.userName + ' נסע בו לאחרונה'; }
@@ -1218,14 +1227,34 @@ function renderKmAdmin() {
   var ck = S.data.carKm || {};
   $('kmTable').innerHTML = carsActive().map(function (c) {
     var k = ck[c.id];
-    if (!k) return '<tr><td>' + esc(c.name) + '</td><td class="muted" colspan="4">עדיין אין דיווח</td></tr>';
-    var next = nextServiceKm(k.km), left = next - k.km;
+    var btn = '<td><button class="btn ghost sm" type="button" data-svc="' + c.id + '">בוצע טיפול</button></td>';
+    if (!k) return '<tr><td>' + esc(c.name) + '</td><td class="muted" colspan="4">עדיין אין דיווח</td>' + btn + '</tr>';
+    var next = nextServiceKm(k.km, c.id), left = next - k.km, done = svcDoneOf(c.id);
     var col = left <= 500 ? 'var(--bad)' : left <= 1500 ? 'var(--warn)' : 'var(--ok)';
-    return '<tr><td>' + esc(c.name) + '</td><td>' + fmtN(k.km) + ' ק״מ <span class="muted">(' + dm(k.at.slice(0, 10)) + ')</span></td><td>' + esc(k.userName) + '</td><td>' + fmtN(next) + '</td><td style="color:' + col + ';font-weight:700">' + (left <= 0 ? 'הגיע זמן טיפול' : fmtN(left) + ' ק״מ') + '</td></tr>';
+    return '<tr><td>' + esc(c.name) + '</td><td>' + fmtN(k.km) + ' ק״מ <span class="muted">(' + dm(k.at.slice(0, 10)) + ')</span></td><td>' + esc(k.userName) + '</td><td>' + fmtN(next) + (done ? '<div class="muted" style="font-size:12px">אחרון: ' + fmtN(done) + '</div>' : '') + '</td><td style="color:' + col + ';font-weight:700">' + (left <= 0 ? 'הגיע זמן טיפול' : fmtN(left) + ' ק״מ') + '</td>' + btn + '</tr>';
   }).join('');
   var keep = $('akCar').value;
   $('akCar').innerHTML = '<option value=""></option>' + carsActive().map(function (c) { return '<option value="' + c.id + '"' + (c.id === keep ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('');
 }
+$('kmTable').addEventListener('click', function (e) {
+  var b = e.target.closest('[data-svc]'); if (!b) return;
+  var id = b.getAttribute('data-svc'), c = carById(id), k = (S.data.carKm || {})[id];
+  var due = k ? dueServiceKm(k.km, id) : (svcDoneOf(id) ? svcDoneOf(id) + 15000 : 15000);
+  var info = k ? 'קילומטראז\' אחרון: ' + fmtN(k.km) + ' ק״מ.' : 'עדיין אין דיווח קילומטראז\' לרכב הזה.';
+  askConfirm('בוצע טיפול?', '<b>' + esc(c ? c.name : '') + '</b> · ' + info +
+    '<label class="f" style="margin-top:10px">איזה טיפול בוצע (ק״מ)<input class="i" id="svcMs" inputmode="numeric" value="' + due + '"></label>' +
+    '<div class="muted" id="svcPrev" style="margin-top:6px"></div>', 'סמן שבוצע').then(function (yes) {
+    if (!yes) return;
+    api('serviceDone', { carId: id, milestone: ($('svcMs') || {}).value || due }).then(function (r) {
+      msg($('aMsg'), r.ok ? 'נרשם טיפול ' + fmtN(r.milestone) + ' ל' + (c ? c.name : '') + '. הטיפול הבא ב-' + fmtN(r.next) + (r.left != null ? ' (עוד ' + fmtN(r.left) + ' ק״מ)' : '') : r.message, r.ok);
+      window.scrollTo(0, 0);
+      if (r.data) applyAdmin(r); else loadAdmin();
+    });
+  });
+  var upd = function () { var v = Math.round(Number(String(($('svcMs') || {}).value || '').replace(/[^\d]/g, ''))); var el = $('svcPrev'); if (!el) return;
+    el.textContent = v && v % 15000 === 0 ? 'הטיפול הבא יהיה ב-' + fmtN(v + 15000) + (k ? ' (עוד ' + fmtN(Math.max(v + 15000, Math.ceil(k.km / 15000) * 15000) - k.km) + ' ק״מ)' : '') : 'יש להזין כפולה של 15,000 (למשל 105000)'; };
+  upd(); if ($('svcMs')) $('svcMs').addEventListener('input', upd);
+});
 $('akForm').addEventListener('submit', function (e) {
   e.preventDefault();
   var b = $('akBtn'), force = b.getAttribute('data-force') === '1';
@@ -1694,11 +1723,11 @@ document.addEventListener('keydown', function (e) {
 });
 function markMaint(car, d) {
   var c = carById(car);
-  askConfirm('לסמן בטיפול?', '<b>' + esc(c ? c.name : '') + '</b> ב' + dayName(d) + ' ' + ltr(dm(d)) + '<label class="f" style="margin-top:10px">הערה (לא חובה)<input class="i" id="mtNote" maxlength="120" placeholder="למשל: טיפול 30,000"></label>', 'סמן בטיפול').then(function (yes) {
+  askConfirm('לסמן בטיפול?', '<b>' + esc(c ? c.name : '') + '</b> ב' + dayName(d) + ' ' + ltr(dm(d)) + '<label class="f" style="margin-top:10px">הערה (לא חובה)<input class="i" id="mtNote" maxlength="120" placeholder="למשל: טיפול 30,000"></label><label class="check" style="margin-top:8px"><input type="checkbox" id="mtSvc"> טיפול תקופתי – לאפס את הספירה לטיפול הבא</label>', 'סמן בטיפול').then(function (yes) {
     if (!yes) return;
     boardMsg('שומר…', true);
-    api('addMaint', { carId: car, fromDate: d, toDate: d, note: ($('mtNote') || {}).value || '', force: false }).then(function (r) {
-      if (!r.ok) boardMsg(r.message); else boardMsg('הרכב סומן בטיפול', true);
+    api('addMaint', { carId: car, fromDate: d, toDate: d, note: ($('mtNote') || {}).value || '', isService: !!($('mtSvc') || {}).checked, force: false }).then(function (r) {
+      if (!r.ok) boardMsg(r.message); else boardMsg('הרכב סומן בטיפול' + (r.milestone ? ' · טיפול ' + fmtN(r.milestone) + ', הבא ב-' + fmtN(r.milestone + 15000) : ''), true);
       if (r.data) applyAdmin(r); else loadAdmin();
     });
   });
@@ -1859,7 +1888,7 @@ $('tFrom').addEventListener('change', function () { if (!$('tTo').value || $('tT
 $('tForm').addEventListener('submit', function (e) {
   e.preventDefault();
   var b = $('tBtn'), force = b.getAttribute('data-force') === '1';
-  var body = { carId: $('tCar').value, fromDate: $('tFrom').value, toDate: $('tTo').value, note: $('tNote').value, force: force };
+  var body = { carId: $('tCar').value, fromDate: $('tFrom').value, toDate: $('tTo').value, note: $('tNote').value, isService: $('tSvc').checked, force: force };
   if (!body.carId) return msg($('aMsg'), 'יש לבחור רכב');
   b.disabled = true; b.innerHTML = '<span class="spin"></span>';
   api('addMaint', body).then(function (r) {
@@ -1870,7 +1899,7 @@ $('tForm').addEventListener('submit', function (e) {
       return;
     }
     b.removeAttribute('data-force'); b.textContent = 'סמן כבטיפול';
-    $('tNote').value = ''; $('tFrom').value = ''; $('tTo').value = '';
+    $('tNote').value = ''; $('tFrom').value = ''; $('tTo').value = ''; $('tSvc').checked = false;
     msg($('aMsg'), force ? 'הרכב סומן כבטיפול. נסיעות שמשובצות אליו בימים האלה מסומנות באדום ב"שיבוצים קרובים" – העבר אותן לרכב אחר' : 'הרכב סומן כבטיפול', true);
     if (r.data) applyAdmin(r); else loadAdmin();
   });

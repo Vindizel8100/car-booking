@@ -15,8 +15,8 @@ var MAX_FAILS = 5;
 
 var SHEETS = {
   Users: ['name', 'passHash', 'role', 'createdAt'],
-  Cars: ['id', 'name', 'plate', 'active'],
-  Maintenance: ['id', 'carId', 'fromDate', 'toDate', 'note', 'createdBy'],
+  Cars: ['id', 'name', 'plate', 'active', 'serviceDone'],
+  Maintenance: ['id', 'carId', 'fromDate', 'toDate', 'note', 'createdBy', 'service'],
   Subscriptions: ['userName', 'endpoint', 'createdAt'],
   Notices: ['id', 'userName', 'title', 'text', 'view', 'createdAt', 'delivered'],
   History: ['id', 'at', 'by', 'userName', 'action', 'text', 'reqId'],
@@ -89,7 +89,7 @@ function handle(req) {
   if (a === 'myNotices') return myNotices(me);
   if (a === 'myKm') return myKm(me);
   if (a === 'reportFault') return withLock(function () { return reportFault(me, req); });
-  if (a === 'reportKm') { res = withLock(function () { return reportKm(me, req); }); if (res.ok && me.role === 'admin') { var dd = adminData(); res.data = { requests: dd.requests, cars: dd.cars, users: dd.users, maint: dd.maint, carKm: dd.carKm, faults: dd.faults }; } return res; }
+  if (a === 'reportKm') { res = withLock(function () { return reportKm(me, req); }); if (res.ok && me.role === 'admin') { var dd = adminData(); res.data = { requests: dd.requests, cars: dd.cars, users: dd.users, maint: dd.maint, carKm: dd.carKm, faults: dd.faults, svcDone: dd.svcDone }; } return res; }
   if (a === 'pushTest') { notify(me.name, 'שריון רכבי מחלקה', 'התראת ניסיון – ההתראות פועלות בטלפון הזה ✓', me.role === 'admin' ? 'req' : 'mine'); return { ok: true }; }
 
   if (a === 'createRequest') res = withLock(function () { return createRequest(me, req); });
@@ -120,12 +120,13 @@ function handle(req) {
     adminEdit: function () { return adminEdit(me, req); },
     closeFault: function () { return closeFault(me, req.id); },
     addMaint: function () { return addMaint(me, req); },
+    serviceDone: function () { return markServiceDone(me, req); },
     removeMaint: function () { return removeMaint(req.id); }
   };
   if (!fns[a]) return { ok: false, message: 'פעולה לא מוכרת' };
   res = withLock(fns[a]);
   var d = adminData();
-  res.data = { requests: d.requests, cars: d.cars, users: d.users, maint: d.maint, carKm: d.carKm, faults: d.faults };
+  res.data = { requests: d.requests, cars: d.cars, users: d.users, maint: d.maint, carKm: d.carKm, faults: d.faults, svcDone: d.svcDone };
   return res;
 }
 
@@ -634,6 +635,48 @@ function lastKmByCarRaw() {
 }
 function fmtNum(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
 function nextService(km) { return Math.max(SERVICE_EVERY, Math.ceil(km / SERVICE_EVERY) * SERVICE_EVERY); }
+/* הטיפול האחרון שבוצע לכל רכב (לפי סף הק"מ, למשל 105000): { carId: 105000 }
+   מגיע מסימון "בוצע טיפול" בטבלה, או מיום "בטיפול" ביומן שסומן כטיפול תקופתי והתאריך שלו כבר הגיע */
+function serviceDoneByCar() {
+  var out = {}, today = Utilities.formatDate(new Date(), tz(), 'yyyy-MM-dd');
+  readRows('Cars').forEach(function (c) { var v = Number(c.serviceDone) || 0; if (v) out[c.id] = v; });
+  readRows('Maintenance').forEach(function (m) {
+    var v = Number(m.service) || 0;
+    if (v && m.fromDate <= today && v > (out[m.carId] || 0)) out[m.carId] = v;
+  });
+  return out;
+}
+/* הטיפול הבא: 15,000 אחרי הטיפול שבוצע. טיפול שבוצע מוקדם (למשל 105,000 ב-104,300) מזיז את הבא ל-120,000 */
+function nextServiceFor(carId, km, done) {
+  if (done === undefined) done = serviceDoneByCar()[carId] || 0;
+  return Math.max(nextService(km), done ? done + SERVICE_EVERY : 0);
+}
+/* איזה טיפול מבצעים עכשיו: אם עבר סף ועדיין לא סומן (איחור של עד 7,500 ק"מ) – אותו סף, אחרת הסף הבא */
+function dueMilestone(carId, km) {
+  var done = serviceDoneByCar()[carId] || 0, passed = Math.floor(km / SERVICE_EVERY) * SERVICE_EVERY;
+  if (passed > done && passed > 0 && km - passed < SERVICE_EVERY / 2) return passed;
+  return nextServiceFor(carId, km, done);
+}
+function quietServiceAlerts(carId, milestone) {
+  var props = PropertiesService.getScriptProperties(), key = 'svc_' + carId;
+  if (milestone > Number(props.getProperty(key) || 0)) props.setProperty(key, String(milestone));
+}
+/* "בוצע טיפול" מהטבלה. אפשר לתקן את הסף ידנית (גם להוריד, לביטול סימון שגוי) */
+function markServiceDone(me, q) {
+  var car = findRow('Cars', 'id', q.carId);
+  if (!car || car.data.active !== 'yes') return { ok: false, message: 'יש לבחור רכב' };
+  var last = lastKmByCar()[q.carId], km = last ? last.km : 0;
+  var ms = q.milestone ? Math.round(Number(String(q.milestone).replace(/[^\d]/g, ''))) : dueMilestone(q.carId, km);
+  if (!ms || ms % SERVICE_EVERY) return { ok: false, message: 'הטיפול צריך להיות כפולה של ' + fmtNum(SERVICE_EVERY) + ' (למשל 105,000)' };
+  updateRow('Cars', car.row, { serviceDone: String(ms) });
+  // ימי "טיפול תקופתי" ביומן עם סף גבוה יותר היו גוברים על התיקון – מורידים להם את הסף
+  var mc = SHEETS.Maintenance, iCar = mc.indexOf('carId'), iSvc = mc.indexOf('service');
+  vals('Maintenance').slice().forEach(function (r, i) { if (cellStr(r[iCar], 'carId') === q.carId && Number(r[iSvc]) > ms) updateRow('Maintenance', i + 2, { service: String(ms) }); });
+  quietServiceAlerts(q.carId, ms);
+  var next = nextServiceFor(q.carId, km);
+  hist('בוצע טיפול', '', car.data.name + ' · טיפול ' + fmtNum(ms) + ' ק״מ' + (km ? ' (ב-' + fmtNum(km) + ')' : '') + ' · הבא ב-' + fmtNum(next), '');
+  return { ok: true, milestone: ms, next: next, left: km ? next - km : null };
+}
 /* הרכב שהעובד כנראה נוסע בו עכשיו: נסיעה מאושרת של היום, ואם אין – האחרונה שהייתה */
 function suggestKmCar(name) {
   var today = Utilities.formatDate(new Date(), tz(), 'yyyy-MM-dd');
@@ -661,7 +704,9 @@ function reportKm(me, q) {
   // התראה למזכירות כשמתקרבים לטיפול (כל 15,000 ק"מ) או כשעברו סף בלי התראה
   var props = PropertiesService.getScriptProperties(), key = 'svc_' + q.carId;
   var notified = Number(props.getProperty(key) || 0);
-  var passed = Math.floor(km / SERVICE_EVERY) * SERVICE_EVERY, next = nextService(km), left = next - km;
+  var done = serviceDoneByCar()[q.carId] || 0;
+  var passed = Math.floor(km / SERVICE_EVERY) * SERVICE_EVERY, next = nextServiceFor(q.carId, km, done), left = next - km;
+  if (passed <= done) passed = 0; // הטיפול של הסף הזה כבר בוצע
   var name = car.data.name + (car.data.plate ? ' (' + car.data.plate + ')' : '');
   if (passed > 0 && passed > notified && last && last.km < passed) {
     notifyAdmins('🔧 ' + name + ' עבר ' + fmtNum(passed) + ' ק״מ – הגיע זמן טיפול (עכשיו ' + fmtNum(km) + ' ק״מ)');
@@ -752,9 +797,12 @@ function addMaint(me, q) {
   if (to < from) return { ok: false, message: 'תאריך הסיום לפני תאריך ההתחלה' };
   var busy = readRows('Requests').filter(function (x) { return x.status === 'approved' && x.carId === q.carId && x.fromDate <= to && x.toDate >= from; });
   if (busy.length && !q.force) return { ok: false, needForce: true, message: car.data.name + ' משובץ בימים האלה ל' + busy.map(function (x) { return x.userName + ' (' + x.fromDate + ')'; }).join(', ') + '. כדאי להעביר אותם לרכב אחר' };
-  appendRow('Maintenance', { id: 'm' + Date.now().toString(36), carId: q.carId, fromDate: from, toDate: to, note: clip(q.note, 100), createdBy: me.name });
-  hist('רכב בטיפול', '', car.data.name + ' · ' + rangeTxt(from, to) + (q.note ? ' · ' + clip(q.note, 100) : ''), '');
-  return { ok: true };
+  var ms = 0;
+  if (q.isService) { var lk = lastKmByCar()[q.carId]; ms = dueMilestone(q.carId, lk ? lk.km : 0); }
+  appendRow('Maintenance', { id: 'm' + Date.now().toString(36), carId: q.carId, fromDate: from, toDate: to, note: clip(q.note, 100), createdBy: me.name, service: ms ? String(ms) : '' });
+  if (ms) quietServiceAlerts(q.carId, ms);
+  hist('רכב בטיפול', '', car.data.name + ' · ' + rangeTxt(from, to) + (q.note ? ' · ' + clip(q.note, 100) : '') + (ms ? ' · טיפול תקופתי ' + fmtNum(ms) + ' ק״מ' : ''), '');
+  return { ok: true, milestone: ms };
 }
 function removeMaint(id) {
   var r = findRow('Maintenance', 'id', id);
@@ -778,7 +826,7 @@ function adminData() {
   reqs = reqs.filter(function (r) { return r.status === 'pending' || r.toDate >= cutoff; });
   var users = readRows('Users').filter(function (u) { return !isMaster(u.name); }).map(function (u) { return { name: u.name, role: u.role }; });
   var faults = readRows('Faults').filter(function (f) { return f.status !== 'closed' || f.closedAt >= cutoff; });
-  return { ok: true, requests: reqs, cars: readRows('Cars'), users: users, maint: maintList(), carKm: lastKmByCar(), faults: faults };
+  return { ok: true, requests: reqs, cars: readRows('Cars'), users: users, maint: maintList(), carKm: lastKmByCar(), faults: faults, svcDone: serviceDoneByCar() };
 }
 
 function decide(me, q) {
