@@ -401,7 +401,7 @@ table.t th{color:var(--muted);font-weight:500;border-top:none}
 <div id="loading" class="center"><span class="spin"></span></div>
 
 <script>
-var APP_VERSION = '2026-11-30-1';
+var APP_VERSION = '2026-12-03-1';
 var API = 'https://script.google.com/macros/s/AKfycbxx1JL_72prP_jSFRQzfS3mdFycX1QDMK7Udg58ApQ7if3GptH0eQyUbRFwSElW9VU/exec';
 var S = { editUser: null, token: null, name: '', role: '', view: '', data: null, week: 0, mine: null };
 var $ = function (id) { return document.getElementById(id); };
@@ -411,28 +411,38 @@ function load(k) { try { return localStorage.getItem(k) || sessionStorage.getIte
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
 function show(el, on) { el.classList.toggle('hidden', !on); }
 
-var busy = 0, seq = 0, appliedSeq = 0;
-function setBusy(d) { busy += d; show($('sync'), busy > 0); }
+var busy = 0, seq = 0, applied = {};
+function setBusy(d) { busy = Math.max(0, busy + d); show($('sync'), busy > 0); }
+/* פעולות שרק קוראות נתונים. אם השרת לא עונה בזמן מוותרים עליהן בשקט (הרענון הבא ינסה שוב) */
+var READ_ONLY = { adminData: 1, myRequests: 1, board: 1, myNotices: 1, myKm: 1, me: 1, history: 1, report: 1, vapidKey: 1 };
 function api(action, body) {
   body = body || {};
   body.action = action;
   if (S.token) body.token = S.token;
-  var n = ++seq;
+  var n = ++seq, payload, ctl = window.AbortController ? new AbortController() : null, timedOut = false;
+  try { payload = JSON.stringify(body); } catch (e) { return Promise.resolve({ ok: false, message: 'שגיאה פנימית בשליחה' }); }
   setBusy(1);
-  return fetch(API, { method: 'POST', body: JSON.stringify(body) })
+  /* בלי מגבלת זמן, בקשה שנתקעה (רשת חלשה, חזרה לאתר אחרי שהטלפון היה ברקע) השאירה את "מתעדכן…" לתמיד */
+  var timer, limit = new Promise(function (_, no) { timer = setTimeout(function () { timedOut = true; if (ctl) ctl.abort(); no(new Error('timeout')); }, READ_ONLY[action] ? 20000 : 45000); });
+  var req = fetch(API, ctl ? { method: 'POST', body: payload, signal: ctl.signal } : { method: 'POST', body: payload });
+  return Promise.race([req, limit])
     .then(function (r) { return r.json(); })
     .then(function (res) {
       if (!res.ok && res.error === 'AUTH') { logout(); throw new Error(res.message); }
       res._seq = n;
       return res;
     })
-    .catch(function (e) { if (e && e.message && /יש להתחבר/.test(e.message)) throw e; return { ok: false, message: 'אין חיבור לשרת. בדוק את האינטרנט ונסה שוב' }; })
-    .then(function (res) { setBusy(-1); return res; }, function (e) { setBusy(-1); throw e; });
+    .catch(function (e) {
+      if (e && e.message && /יש להתחבר/.test(e.message)) throw e;
+      if (timedOut) return { ok: false, timeout: true, message: READ_ONLY[action] ? 'השרת לא ענה בזמן. נסה שוב' : 'השרת לא ענה בזמן. רענן את הדף כדי לבדוק אם הפעולה נשמרה' };
+      return { ok: false, message: 'אין חיבור לשרת. בדוק את האינטרנט ונסה שוב' };
+    })
+    .then(function (res) { clearTimeout(timer); setBusy(-1); return res; }, function (e) { clearTimeout(timer); setBusy(-1); throw e; });
 }
 /* מקבלים נתונים רק אם הם חדשים יותר ממה שכבר מוצג */
-function fresh(r) { if (!r._seq || r._seq < appliedSeq) return false; appliedSeq = r._seq; return true; }
-function applyAdmin(r) { if (r && r.data && fresh(r)) { S.data = r.data; saveC('admin', S.data); renderAdmin(); } }
-function applyMine(r) { if (r && r.mine) { if (fresh(r)) { S.mine = r.mine; saveC('mine', S.mine); renderMine(); checkNotices(S.mine.requests); } } else loadMine(); }
+function fresh(r, kind) { kind = kind || 'x'; if (!r._seq || r._seq < (applied[kind] || 0)) return false; applied[kind] = r._seq; return true; }
+function applyAdmin(r) { if (r && r.data && fresh(r, 'admin')) { S.data = r.data; saveC('admin', S.data); renderAdmin(); } }
+function applyMine(r) { if (r && r.mine) { if (fresh(r, 'mine')) { S.mine = r.mine; saveC('mine', S.mine); renderMine(); checkNotices(S.mine.requests); } } else loadMine(); }
 /* זיכרון מקומי של הנתונים האחרונים: המסך מוצג מיד בפתיחה, והעדכון מהשרת מגיע ברקע */
 function cKey(k) { return 'cb_c_' + k + '_' + S.name; }
 function saveC(k, v) { try { (S.remember ? localStorage : sessionStorage).setItem(cKey(k), JSON.stringify({ t: Date.now(), v: v })); } catch (e) {} }
@@ -693,7 +703,7 @@ function loadMine() {
   api('myRequests').then(function (r) {
     if (!r.ok) { if (!S.mine) $('mineList').innerHTML = '<div class="msg err">' + esc(r.message) + '</div>'; return; }
     if (r.users) { S.peers = r.users; saveC('peers', S.peers); if (!S.resubmit) show($('forBox'), true); if (!$('forPanel').classList.contains('hidden')) fillFor(); }
-    if (fresh(r)) { S.mine = { requests: r.requests, cars: r.cars }; saveC('mine', S.mine); renderMine(); checkNotices(S.mine.requests); }
+    if (fresh(r, 'mine')) { S.mine = { requests: r.requests, cars: r.cars }; saveC('mine', S.mine); renderMine(); checkNotices(S.mine.requests); }
   });
 }
 function dateList(a, b) {
@@ -863,8 +873,8 @@ $('mineList').addEventListener('click', function (e) {
 function loadAdmin() {
   if (!S.data) $('pendList').innerHTML = '<div class="center"><span class="spin"></span></div>';
   api('adminData').then(function (r) {
-    if (!r.ok) return msg($('aMsg'), r.message);
-    if (fresh(r)) { S.data = { requests: r.requests, cars: r.cars, users: r.users, maint: r.maint || [], carKm: r.carKm || {}, faults: r.faults || [] }; saveC('admin', S.data); renderAdmin(); }
+    if (!r.ok) return (r.timeout && S.data) ? null : msg($('aMsg'), r.message);
+    if (fresh(r, 'admin')) { S.data = { requests: r.requests, cars: r.cars, users: r.users, maint: r.maint || [], carKm: r.carKm || {}, faults: r.faults || [], svcDone: r.svcDone || {} }; saveC('admin', S.data); renderAdmin(); }
   });
 }
 function src() { return S.role === 'admin' ? S.data : S.board; }
@@ -876,7 +886,7 @@ function maintOf(carId, from, to) {
 function loadBoard() {
   api('board').then(function (r) {
     if (!r.ok) return;
-    if (fresh(r)) { S.board = { requests: r.requests, cars: r.cars, maint: r.maint || [] }; S.boardAt = Date.now(); saveC('board', S.board); if (S.view === 'board') renderBoard(); if (S.view === 'new') renderCarPick(); }
+    if (fresh(r, 'board')) { S.board = { requests: r.requests, cars: r.cars, maint: r.maint || [] }; S.boardAt = Date.now(); saveC('board', S.board); if (S.view === 'board') renderBoard(); if (S.view === 'new') renderCarPick(); }
   });
 }
 function carById(id) { for (var i = 0; i < S.data.cars.length; i++) if (S.data.cars[i].id === id) return S.data.cars[i]; return null; }
@@ -1154,7 +1164,7 @@ function suggestCar(q, free) {
 function fmtN(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
 function loadKm() {
   if (!S.km) $('kList').innerHTML = '<div class="center"><span class="spin"></span></div>';
-  api('myKm').then(function (r) { if (r.ok && fresh(r)) { S.km = r; renderKm(true); } });
+  api('myKm').then(function (r) { if (r.ok && fresh(r, 'km')) { S.km = r; renderKm(true); } });
 }
 function renderKm(first) {
   var r = S.km, keep = $('kCar').value || (first ? r.suggested : '');
