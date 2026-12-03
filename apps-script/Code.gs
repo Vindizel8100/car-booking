@@ -58,7 +58,7 @@ function doGet() {
 }
 
 function doPost(e) {
-  var out; SH = {}; VALS = {};
+  var out; SH = {}; VALS = {}; CHANGED = false;
   try {
     var req = JSON.parse(e.postData.contents || '{}');
     out = handle(req);
@@ -67,6 +67,8 @@ function doPost(e) {
   } catch (err) {
     out = { ok: false, error: String(err && err.message || err) };
   }
+  // אחרי שינוי: שומרים לגיליון ומבטלים שוב את הזיכרון, למקרה שבקשה מקבילה קראה נתונים ישנים בינתיים
+  if (CHANGED) { try { SpreadsheetApp.flush(); } catch (e4) {} bumpGen(); }
   return json(out);
 }
 
@@ -813,14 +815,34 @@ function removeMaint(id) {
 }
 
 /* לוח רכבים לעובדים: רק נסיעות מאושרות, בלי פרטים אישיים מעבר לשם ויעד */
-function boardData() {
+function boardData() { return cached('brd', boardDataRaw); }
+function boardDataRaw() {
   var cutoff = Utilities.formatDate(new Date(Date.now() - 60 * 86400000), tz(), 'yyyy-MM-dd');
   var reqs = readRows('Requests').filter(function (r) { return r.status === 'approved' && r.toDate >= cutoff; })
     .map(function (r) { return { id: r.id, userName: r.userName, carId: r.carId, fromDate: r.fromDate, toDate: r.toDate, destination: r.destination, dayDest: r.dayDest, status: r.status }; });
   return { ok: true, requests: reqs, cars: activeCars(), maint: maintList() };
 }
 
-function adminData() {
+/* ---------- זיכרון מהיר לנתוני המסכים ----------
+   קריאת 5 לשוניות מהגיליון לוקחת כ-3.5 שניות. מסך המנהל והלוח נשמרים בזיכרון של גוגל (CacheService)
+   עד 5 דקות, ומתבטלים מיד בכל שינוי בנתונים. כך רענון רגיל עונה בתוך כשנייה */
+var DATA_SHEETS = { Requests: 1, Users: 1, Cars: 1, Maintenance: 1, Faults: 1, Mileage: 1 }, CHANGED = false;
+function touched(name) { if (!name || DATA_SHEETS[name]) { if (!CHANGED) bumpGen(); CHANGED = true; } }
+function bumpGen() { try { CacheService.getScriptCache().put('dgen', newId(), 21600); } catch (e) {} }
+function dataGen() {
+  var c = CacheService.getScriptCache(), g = c.get('dgen');
+  if (!g) { g = newId(); c.put('dgen', g, 21600); }
+  return g;
+}
+function cached(key, fn) {
+  var c, k;
+  try { c = CacheService.getScriptCache(); k = key + '_' + dataGen(); var hit = c.get(k); if (hit) return JSON.parse(hit); } catch (e) { c = null; }
+  var v = fn();
+  if (c && !CHANGED) { try { var s = JSON.stringify(v); if (s.length < 95000) c.put(k, s, 300); } catch (e) {} }
+  return v;
+}
+function adminData() { return cached('adm', adminDataRaw); }
+function adminDataRaw() {
   var reqs = readRows('Requests');
   var cutoff = Utilities.formatDate(new Date(Date.now() - 60 * 86400000), tz(), 'yyyy-MM-dd');
   reqs = reqs.filter(function (r) { return r.status === 'pending' || r.toDate >= cutoff; });
@@ -953,7 +975,7 @@ function removeCar(id) {
 
 /* זיכרון לזמן בקשה אחת: לא קוראים את אותה לשונית פעמיים */
 var SH = {}, VALS = {};
-function dirty(name) { if (name) delete VALS[name]; else VALS = {}; if (name === 'Mileage' || !name) { try { CacheService.getScriptCache().remove('carKm1'); } catch (e) {} } }
+function dirty(name) { touched(name); if (name) delete VALS[name]; else VALS = {}; if (name === 'Mileage' || !name) { try { CacheService.getScriptCache().remove('carKm1'); } catch (e) {} } }
 function vals(name) {
   if (VALS[name]) return VALS[name];
   var sh = sheet(name), last = sh.getLastRow();
@@ -1053,7 +1075,7 @@ function setMasterPassword() {
 /* מוחק מגיליון העובדים שורה ישנה של משתמש הגיבוי, אם נשארה */
 function cleanupMasterRow() {
   var r = findRow('Users', 'name', INITIAL_ADMIN_NAME);
-  if (r) sheet('Users').deleteRow(r.row);
+  if (r) { sheet('Users').deleteRow(r.row); dirty('Users'); }
 }
 
 function appendRow(name, obj) {
@@ -1080,6 +1102,7 @@ function updateRow(name, row, patch) {
   if (idx.length === 1) sh.getRange(row, lo + 1).setValue(cur[0]);
   else sh.getRange(row, lo + 1, 1, hi - lo + 1).setValues([cur]);
   if (cache) cur.forEach(function (v, j) { cache[lo + j] = v; });
+  touched(name);
   if (name === 'Mileage') dirty('Mileage');
 }
 
